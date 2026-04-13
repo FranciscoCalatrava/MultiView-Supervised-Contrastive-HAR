@@ -1,0 +1,823 @@
+# ╔═════════════════════════════════╗
+# ║ Environment Variable Integration ║
+# ╚═════════════════════════════════╝
+import os
+import sys
+from time import sleep
+
+# Replace 'ENV_VAR_NAME' with the actual name of your environment variable
+DATA_PATH = os.getenv('CONTRASTIVE_DATA_ROOT')
+ROOT_PATH = os.getenv('CONTRASTIVE_ROOT')
+
+if ROOT_PATH is not None:
+    sys.path.append(ROOT_PATH)
+else:
+    print("Environment variable not found.")
+
+import argparse
+import wandb
+import json
+from datetime import datetime
+import torch
+import torch.nn as nn
+from torch.optim import Adam
+from sklearn.metrics import f1_score, accuracy_score
+import numpy as np
+from tabulate import tabulate
+
+
+import random
+import torch
+import torch.nn.functional as F
+from models.ClassifierHead import ClassifierHead
+from models.cnn import HAR_CNN
+from models.ProjectionHead import ProjectionHead
+from utils.functions import get_dataloader
+import itertools
+from pytorch_metric_learning.losses import NPairsLoss
+from pytorch_metric_learning.losses import SupConLoss
+from pytorch_metric_learning.losses import NTXentLoss
+
+from torch.nn.functional import cosine_similarity
+import matplotlib.pyplot as plt
+
+torch.autograd.set_detect_anomaly(True)
+def _get_sensors_indices(dataset):
+    datasets = {
+        "DSADS": {
+            # DSADS has five IMU locations. Each one has 3 sensor types (acc, gyro, mag)
+            # with 3 axes each → 9 columns per IMU.
+            "T": list(range(0, 9)),  # Indices 0-8 for T (trunk)
+            "RA": list(range(9, 18)),  # Indices 9-17 for right arm
+            "LA": list(range(18, 27)),  # Indices 18-26 for left arm
+            "RL": list(range(27, 36)),  # Indices 27-35 for right leg
+            "LL": list(range(36, 45)),  # Indices 36-44 for left leg
+            "NSensor":5
+            # The final column "activityID" is at index 45 but is not part of the sensor data.
+        },
+        "HAR70PLUS": {
+            # HAR70PLUS has two sensor locations.
+            "back": list(range(0, 3)),  # back_x, back_y, back_z → indices 0-2
+            "thigh": list(range(3, 6)),  # thigh_x, thigh_y, thigh_z → indices 3-5
+            "nSensor": 5
+            # "activityID" is at index 6.
+        },
+        "HARTH": {
+            # HARTH is similar to HAR70PLUS, but the label is called "label".
+            "back": list(range(0, 3)),  # indices 0-2
+            "thigh": list(range(3, 6)),  # indices 3-5
+            # "label" is at index 6.
+        },
+        "MHEALTH": {
+            # MHEALTH has three sensors, with some sensors giving multiple modalities.
+            "chest_sensor": list(range(0, 3)),  # acceleration: indices 0-2
+            "left_ankle_sensor": list(range(3, 9)),  # acceleration (3-5) and gyro (6-8)
+            "right_lower_arm_sensor": list(range(9, 15)),  # acceleration (9-11) and gyro (12-14)
+            # "activityID" is at index 15.
+        },
+        "MOTIONSENSE": {
+            # MOTIONSENSE is a single IMU with 3 acceleration + 3 gyro readings.
+            "imu": list(range(0, 6)),  # indices 0-5
+        },
+        "OPPORTUNITY": {
+            "BACK": list(range(0, 6)),  # Columns 0-5: [acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z]
+            "RUA": list(range(6, 12)),  # Columns 6-11
+            "RLA": list(range(12, 18)),  # Columns 12-17
+            "LUA": list(range(18, 24)),  # Columns 18-23
+            "LLA": list(range(24, 30))  # Columns 24-29
+        },
+        "PAMAP2": {
+            "BACK": list(range(0, 6)),  # Columns 0-5: [acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z]
+            "RUA": list(range(6, 12)),  # Columns 6-11
+            "RLA": list(range(12, 18)),  # Columns 12-17
+            "NSensors": 3
+        }
+    }
+    return datasets[dataset]
+
+
+def log(message, stage="General", metric=None, level="INFO"):
+    time_stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    log_entry = {
+        "time": time_stamp,
+        "stage": stage,
+        "level": level,
+        "message": message
+    }
+    if metric is not None:
+        log_entry['metrics'] = metric
+    print(json.dumps(log_entry))
+
+
+def args_parse():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--lr',     type=float, default=1e-3)
+    parser.add_argument('--epochs', type=int,   default=20)
+    parser.add_argument('--device', type=str,   default='cuda:0')
+    parser.add_argument('--dataset', type=str,   default='PAMAP2')
+    parser.add_argument('--experiment', type=int,   default=1)
+    parser.add_argument('--model_name', type=str,   default='cnn')
+    parser.add_argument('--root', type=str,   default=DATA_PATH)
+    parser.add_argument('--seed',   type=int,   default=0)
+    parser.add_argument('--id',     type=int,   default=0)
+    parser.add_argument('--wandb',  type=bool,  default=True)
+    parser.add_argument('--bs',     type=int,   default=128)
+    parser.add_argument('--nsensor' ,type=int,   default=0 )
+    parser.add_argument('--nclass', type=int,   default=0 )
+    parser.add_argument('--window', type=int,   default=0)
+    parser.add_argument('--trainsize' ,type=float,   default=1.0)
+
+    args = parser.parse_args()
+
+    ##Manual initialization that dependson the type of dataset
+
+    window = {'PAMAP2' :256, 'MHEALTH' :256, 'REALDISP' :256}
+    nsensor = {'PAMAP2' :6, 'MHEALTH' :6, 'REALDISP' :6}
+    nclass = {'PAMAP2' :12, 'MHEALTH' :12, 'REALDISP' :33}
+
+    args.window = window[args.dataset]
+    args.nsensor = nsensor[args.dataset]
+    args.nclass = nclass[args.dataset]
+
+    return args
+
+
+class Trainer():
+    def __init__(self, Dataloaders, Criterion, Models, Optimizer, args):
+        super(Trainer, self).__init__()
+        self.MODELS = {}
+        self.CRITERIONS = {}
+        self.OPTIMIZERS = {}
+        self.DATALOADERS = {}
+
+        #We have several encoders depending on the different number of sensors.
+        for key, dataloader in Dataloaders.items():
+            setattr(dataloader, key, dataloader)
+            self.DATALOADERS[key] = dataloader
+        for key, model in Models.items():
+            setattr(self, key, model.to(args.device))
+            self.MODELS[key] = model
+        for key, criterion in Criterion.items():
+            setattr(self, key, criterion)
+            self.CRITERIONS[key] = criterion
+        for key, optimizer in Optimizer.items():
+            setattr(self, "Optimizer"+key, optimizer)
+            self.OPTIMIZERS[key] = optimizer
+        for key, value in vars(args).items():
+            setattr(self, key, value)
+        self.SensorIndex = _get_sensors_indices(self.dataset)
+
+    def train_one_epoch(self):
+        # Initialize metrics.
+        average_loss = {key: 0.0 for key in self.MODELS.keys()}
+        running_loss = {key: 0.0 for key in self.MODELS.keys()}
+        total_samples = {key: 0 for key in self.MODELS.keys()}
+
+        classification_performance = {
+            key: {'Accuracy': 0.0, 'F1_Score_Macro': 0.0, 'F1_Score_Weighted': 0.0}
+            for key in self.MODELS if 'ClassifierHead' in key
+        }
+        target_list = {key: [] for key in self.MODELS if 'ClassifierHead' in key}
+        predictions_list = {key: [] for key in self.MODELS if 'ClassifierHead' in key}
+
+        softmax = nn.Softmax(dim=1)
+
+        # Set models to train mode.
+        for model in self.MODELS.values():
+            model.train()
+
+        for samples, labels, person in self.DATALOADERS['Train']:
+            # Shift data to device.
+            samples = torch.unsqueeze(samples, 1).float().to(self.device)
+            labels = labels.long().to(self.device)
+            if len(samples.shape) == 2:
+                samples = torch.unsqueeze(samples, 0)
+                labels = torch.unsqueeze(labels, 0)
+
+            # --- Forward Pass: Process all sensor branches in one loop ---
+            branch_results = {}  # To store per-branch losses and outputs.
+            for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                if sensor == "NSensors":
+                    continue
+
+                # Get sensor-specific data.
+                sensor_samples = samples[:, :, sensor_index, :].clone()  # Shape: (batch_size, 1, 6, window_size)
+                sensor_labels = labels.clone()  # Shape: (batch_size, ...)
+
+                batch_size, _, num_channels, window_size = sensor_samples.shape
+
+                ### Jitter Augmentation with New Augmented Samples
+
+                jitter_prob = 0.4  # 20% chance per sample
+
+                # Generate a mask over the batch dimension to decide which samples to augment.
+                jitter_mask = torch.rand(batch_size, device=sensor_samples.device) < jitter_prob
+
+                # Get indices of samples selected for augmentation.
+                aug_indices = torch.nonzero(jitter_mask, as_tuple=False).squeeze(1)  # shape: (n_aug,)
+
+                if aug_indices.numel() > 0:
+                    # Extract the samples to augment.
+                    samples_to_augment = sensor_samples[aug_indices]  # Shape: (n_aug, 1, 6, window_size)
+
+                    # Compute per-sample standard deviation over channels, time, and window dimensions.
+                    # This returns a tensor of shape (n_aug, 1, 1, 1)
+                    noise_std = 0.1 * samples_to_augment.std(dim=(1, 2, 3), keepdim=True)
+
+                    # Generate jitter noise: a random tensor for each sample scaled by its own noise_std.
+                    jitter_noise = torch.randn_like(samples_to_augment) * noise_std
+
+                    # Create the augmented samples.
+                    augmented_samples = samples_to_augment + jitter_noise
+
+                    # Get the corresponding labels for the augmented samples.
+                    augmented_labels = sensor_labels[aug_indices]
+
+                    # Concatenate the original samples and labels with the augmented ones.
+                    sensor_samples = torch.cat([sensor_samples, augmented_samples], dim=0)
+                    sensor_labels = torch.cat([sensor_labels, augmented_labels], dim=0)
+
+                # Retrieve sensor-specific models.
+                encoder = getattr(self, f"Encoder{id}")
+                classifier_head = getattr(self, f"ClassifierHead{id}")
+
+                # Compute embeddings.
+                embeddings = encoder(sensor_samples)
+                # Compute classifier output and classification loss.
+                class_out = classifier_head(embeddings)
+                loss_class = self.CRITERIONS['CriterionClassifierHead'](class_out, sensor_labels)
+                # Compute projection outputs.
+
+                # Store branch outputs.
+                branch_results[id] = {
+                    'loss_class': loss_class,
+                    'classifier_out': class_out,
+                    'labels':sensor_labels
+                }
+
+            # --- Backward Pass: Update each branch separately ---
+            # Here we combine the branch's classification and NPairs losses.
+            for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                if sensor == "NSensors":
+                    continue
+
+                branch_loss = branch_results[id]['loss_class']
+                # print(f"Branch {id} total loss: {branch_loss.item():.4f}")
+
+                # Zero only this branch's optimizers.
+                self.OPTIMIZERS[f"Encoder{id}"].zero_grad()
+                self.OPTIMIZERS[f"ClassifierHead{id}"].zero_grad()
+
+                # Backward and update.
+                branch_loss.backward()
+                self.OPTIMIZERS[f"Encoder{id}"].step()
+                self.OPTIMIZERS[f"ClassifierHead{id}"].step()
+
+                # Update running losses.
+                running_loss[f"Encoder{id}"] += branch_loss.item()
+                running_loss[f"ClassifierHead{id}"] += branch_results[id]['loss_class'].item()
+
+                # Collect targets and predictions for metrics.
+                target_list[f"ClassifierHead{id}"].append(branch_results[id]['labels'].detach().cpu().numpy())
+                predictions_list[f"ClassifierHead{id}"].append(
+                    torch.argmax(softmax(branch_results[id]['classifier_out']), dim=1)
+                    .detach().cpu().numpy()
+                )
+                total_samples[f"ClassifierHead{id}"] += branch_results[id]['labels'].shape[0]
+
+
+        # --- Compute Performance Metrics per Branch After the Epoch ---
+        for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+            if sensor == "NSensors":
+                continue
+
+            branch_key = f'ClassifierHead{id}'
+            branch_key_1 = f'Encoder{id}'
+            y_true = np.concatenate(target_list[branch_key])
+            y_pred = np.concatenate(predictions_list[branch_key])
+            labels_unique = np.unique(y_true)
+
+
+
+            classification_performance[branch_key]['F1_Score_Macro'] = f1_score(
+                y_true=y_true, y_pred=y_pred, labels=labels_unique, average='macro'
+            )
+            classification_performance[branch_key]['F1_Score_Weighted'] = f1_score(
+                y_true=y_true, y_pred=y_pred, labels=labels_unique, average='weighted'
+            )
+            classification_performance[branch_key]['Accuracy'] = accuracy_score(
+                y_true=y_true, y_pred=y_pred
+            )
+            average_loss[branch_key_1] = running_loss[branch_key_1] / total_samples[branch_key]
+
+        return classification_performance, average_loss
+
+    def validation(self, it):
+        # Initialize metrics.
+        average_loss = {key: 0.0 for key in self.MODELS.keys()}
+        running_loss = {key: 0.0 for key in self.MODELS.keys()}
+        total_samples = {key: 0 for key in self.MODELS.keys()}
+
+        classification_performance = {
+            key: {'Accuracy': 0.0, 'F1_Score_Macro': 0.0, 'F1_Score_Weighted': 0.0}
+            for key in self.MODELS if 'ClassifierHead' in key
+        }
+        target_list = {key: [] for key in self.MODELS if 'ClassifierHead' in key}
+        predictions_list = {key: [] for key in self.MODELS if 'ClassifierHead' in key}
+
+        softmax = nn.Softmax(dim=1)
+
+        # Set models to train mode.
+        for model in self.MODELS.values():
+            model.eval()
+
+        with torch.no_grad():
+
+            for samples, labels, person in self.DATALOADERS['Validation']:
+                # Shift data to device.
+                samples = torch.unsqueeze(samples, 1).float().to(self.device)
+                labels = labels.long().to(self.device)
+                if len(samples.shape) == 2:
+                    samples = torch.unsqueeze(samples, 0)
+                    labels = torch.unsqueeze(labels, 0)
+
+                # --- Forward Pass: Process all sensor branches in one loop ---
+                branch_results = {}  # To store per-branch losses and outputs.
+                for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                    if sensor == "NSensors":
+                        continue
+
+                    # Get sensor-specific data.
+                    sensor_samples = samples[:, :, sensor_index, :].clone()
+                    sensor_labels = labels.clone()
+
+                    # Retrieve sensor-specific models.
+                    encoder = getattr(self, f"Encoder{id}")
+                    classifier_head = getattr(self, f"ClassifierHead{id}")
+
+                    # Compute embeddings.
+                    embeddings = encoder(sensor_samples)
+                    # Compute classifier output and classification loss.
+                    class_out = classifier_head(embeddings)
+                    loss_class = self.CRITERIONS['CriterionClassifierHead'](class_out, sensor_labels)
+                    # Compute projection outputs.
+
+                    # Store branch outputs.
+                    branch_results[id] = {
+                        'loss_class': loss_class,
+                        'classifier_out': class_out,
+                    }
+
+
+
+                # --- Backward Pass: Update each branch separately ---
+                # Here we combine the branch's classification and NPairs losses.
+                for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                    if sensor == "NSensors":
+                        continue
+
+                    branch_loss = branch_results[id]['loss_class']
+                    # print(f"Branch {id} total loss: {branch_loss.item():.4f}")
+
+                    # Update running losses.
+                    running_loss[f"Encoder{id}"] += branch_loss.item()
+                    running_loss[f"ClassifierHead{id}"] += branch_results[id]['loss_class'].item()
+
+                    # Collect targets and predictions for metrics.
+                    target_list[f"ClassifierHead{id}"].append(labels.detach().cpu().numpy())
+                    predictions_list[f"ClassifierHead{id}"].append(
+                        torch.argmax(softmax(branch_results[id]['classifier_out']), dim=1)
+                        .detach().cpu().numpy()
+                    )
+                    total_samples[f"ClassifierHead{id}"] += labels.shape[0]
+
+            # --- Compute Performance Metrics per Branch After the Epoch ---
+            for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                if sensor == "NSensors":
+                    continue
+
+                branch_key = f'ClassifierHead{id}'
+                branch_key_1 = f'Encoder{id}'
+                y_true = np.concatenate(target_list[branch_key])
+                y_pred = np.concatenate(predictions_list[branch_key])
+                labels_unique = np.unique(y_true)
+
+
+
+                classification_performance[branch_key]['F1_Score_Macro'] = f1_score(
+                    y_true=y_true, y_pred=y_pred, labels=labels_unique, average='macro'
+                )
+                classification_performance[branch_key]['F1_Score_Weighted'] = f1_score(
+                    y_true=y_true, y_pred=y_pred, labels=labels_unique, average='weighted'
+                )
+                classification_performance[branch_key]['Accuracy'] = accuracy_score(
+                    y_true=y_true, y_pred=y_pred
+                )
+                average_loss[branch_key_1] = running_loss[branch_key_1] / total_samples[branch_key]
+
+        return classification_performance, average_loss
+
+    def soft_vote(self, predictions):
+        """
+        Performs soft voting by averaging probability distributions from multiple classifiers.
+        Args:
+            predictions (list of tensors): Each tensor should be of shape [batch_size, num_classes]
+                containing probability scores for each class.
+        Returns:
+            torch.Tensor: Final predictions after soft voting.
+        """
+        # Stack predictions to get a tensor of shape (num_classifiers, batch_size, num_classes)
+        predictions_stack = torch.stack(predictions, dim=0)
+
+        # Average probabilities across classifiers (dimension 0)
+        avg_probs = torch.mean(predictions_stack, dim=0)  # Shape: (batch_size, num_classes)
+
+        # Get the final prediction per sample (class with highest average probability)
+        final_preds = torch.argmax(avg_probs, dim=1)
+        return final_preds
+
+    def Tester(self):
+        # Initialize metrics.
+        average_loss = {key: 0.0 for key in self.MODELS.keys()}
+        running_loss = {key: 0.0 for key in self.MODELS.keys()}
+        total_samples = {key: 0 for key in self.MODELS.keys()}
+
+        classification_performance = {
+            key: {'Accuracy': 0.0, 'F1_Score_Macro': 0.0, 'F1_Score_Weighted': 0.0}
+            for key in self.MODELS if 'ClassifierHead' in key
+        }
+        target_list = {key: [] for key in self.MODELS if 'ClassifierHead' in key}
+        predictions_list = {key: [] for key in self.MODELS if 'ClassifierHead' in key}
+        predictions_prob_list = {key: [] for key in self.MODELS if 'ClassifierHead' in key}
+
+        softmax = nn.Softmax(dim=1)
+
+        # Set models to train mode.
+        for model in self.MODELS.values():
+            model.eval()
+
+        with torch.no_grad():
+
+            for samples, labels, person in self.DATALOADERS['Test']:
+                # Shift data to device.
+                samples = torch.unsqueeze(samples, 1).float().to(self.device)
+                labels = labels.long().to(self.device)
+                if len(samples.shape) == 2:
+                    samples = torch.unsqueeze(samples, 0)
+                    labels = torch.unsqueeze(labels, 0)
+
+                # --- Forward Pass: Process all sensor branches in one loop ---
+                branch_results = {}  # To store per-branch losses and outputs.
+                for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                    if sensor == "NSensors":
+                        continue
+
+                    # Get sensor-specific data.
+                    sensor_samples = samples[:, :, sensor_index, :].clone()
+                    sensor_labels = labels.clone()
+
+                    # Retrieve sensor-specific models.
+                    encoder = getattr(self, f"Encoder{id}")
+                    classifier_head = getattr(self, f"ClassifierHead{id}")
+                    projection_head = getattr(self, f"ProjectionHead{id}")
+
+                    # Compute embeddings.
+                    embeddings = encoder(sensor_samples)
+                    # Compute classifier output and classification loss.
+                    class_out = classifier_head(embeddings)
+                    loss_class = self.CRITERIONS['CriterionClassifierHead'](class_out, sensor_labels)
+                    # Compute projection outputs.
+                    proj_out = projection_head(embeddings)
+
+                    # Store branch outputs.
+                    branch_results[id] = {
+                        'loss_class': loss_class,
+                        'classifier_out': class_out,
+                        'projection_out': proj_out,
+                    }
+
+                # --- Global NPairs Loss: Compute per-branch NPairs loss separately ---
+                # Since NPairsLoss doesn't support per-sample reduction, we run it for each branch.
+                for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                    if sensor == "NSensors":
+                        continue
+
+                    # Get the branch's projections.
+                    branch_projections = branch_results[id]['projection_out']
+                    # Create a label tensor for this branch (all samples have the same label).
+                    branch_labels = torch.full((branch_projections.size(0),), id, device=branch_projections.device)
+                    # Compute NPairs loss for this branch.
+                    branch_npairs_loss = self.CRITERIONS['CriterionProjectioHead'](branch_projections, branch_labels)
+                    branch_results[id]['loss_contrast'] = branch_npairs_loss
+
+                # --- Backward Pass: Update each branch separately ---
+                # Here we combine the branch's classification and NPairs losses.
+                for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                    if sensor == "NSensors":
+                        continue
+
+                    # Collect targets and predictions for metrics.
+                    target_list[f"ClassifierHead{id}"].append(labels.detach().cpu().numpy())
+                    predictions_list[f"ClassifierHead{id}"].append(
+                        torch.argmax(softmax(branch_results[id]['classifier_out']), dim=1)
+                        .detach().cpu().numpy()
+                    )
+
+                    predictions_prob_list[f"ClassifierHead{id}"].append(softmax(branch_results[id]['classifier_out']).detach().cpu().numpy()
+                                                                        )
+                    total_samples[f"ClassifierHead{id}"] += labels.shape[0]
+                    total_samples[f"ProjectionHead{id}"] += branch_projections.size(0)
+
+            # --- Compute Performance Metrics per Branch After the Epoch ---
+            for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                if sensor == "NSensors":
+                    continue
+
+                branch_key = f'ClassifierHead{id}'
+                y_true = np.concatenate(target_list[branch_key])
+                y_pred = np.concatenate(predictions_list[branch_key])
+                y_prob_pred = np.concatenate(predictions_prob_list[branch_key])
+                labels_unique = np.unique(y_true)
+
+
+                classification_performance[branch_key]['F1_Score_Macro'] = f1_score(
+                    y_true=y_true, y_pred=y_pred, labels=labels_unique, average='macro'
+                )
+                classification_performance[branch_key]['F1_Score_Weighted'] = f1_score(
+                    y_true=y_true, y_pred=y_pred, labels=labels_unique, average='weighted'
+                )
+                classification_performance[branch_key]['Accuracy'] = accuracy_score(
+                    y_true=y_true, y_pred=y_pred
+                )
+
+            print(classification_performance)
+
+            y_pred_list_prob= []
+
+            # --- Compute Performance Metrics per Branch After the Epoch ---
+            for id, (sensor, sensor_index) in enumerate(self.SensorIndex.items()):
+                if sensor == "NSensors":
+                    continue
+
+                branch_key = f'ClassifierHead{id}'
+                y_pred_list_prob.append(torch.tensor(np.concatenate(predictions_prob_list[branch_key])))
+
+            self.soft_vote(y_pred_list_prob)
+            classification_performance = {'Classifier':{'Accuracy': 0.0, 'F1_Score_Macro': 0.0, 'F1_Score_Weighted': 0.0} }
+            classification_performance['Classifier']['F1_Score_Macro'] = f1_score(
+                y_true=y_true, y_pred=y_pred, labels=labels_unique, average='macro'
+            )
+            classification_performance['Classifier']['F1_Score_Weighted'] = f1_score(
+                y_true=y_true, y_pred=y_pred, labels=labels_unique, average='weighted'
+            )
+            classification_performance['Classifier']['Accuracy'] = accuracy_score(
+                y_true=y_true, y_pred=y_pred
+            )
+
+            print(classification_performance)
+
+        return classification_performance
+
+    def save_model(self, model, name, paths):
+        if not os.path.exists(paths):
+            # Create the directory
+            os.makedirs(paths)
+            print(f'Directory {paths} created')
+        else:
+            print(f'Directory {paths} already exists')
+        torch.save(model, name)
+
+    def train(self):
+
+        log("Training starts", "Training")
+        if self.wandb:
+            wandb.init(project='InterpersonContrastive',
+                    entity='aiforlife',
+                    name=f"{self.model_name}_Experiment_{self.experiment}_Seed_{self.seed}_TRainsize_{self.trainsize}")
+
+        self.schedulers = {}
+        for key, optimizer in self.OPTIMIZERS.items():
+            self.schedulers[key] = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer,
+                mode='min',    # monitor for a decrease in loss
+                factor=0.1,    # multiply LR by this factor on plateau
+                patience=5,    # number of epochs to wait before reducing LR
+                verbose=True
+            )
+
+        for e in range(self.epochs):
+            print(e)
+            classification_metrics, loss = self.train_one_epoch()
+
+            print(classification_metrics)
+
+            for i in range(len([a for a in self.MODELS if 'ClassifierHead' in a])):
+                # If you have a loss per sensor, e.g., loss is a list of losses, you can do:
+                # loss_i = loss[i]
+                # Otherwise, if loss is the same for all sensors, simply use loss.
+                loss_i = loss[f'Encoder{i}']
+
+                # Construct the key for the classifier head metrics. Adjust the naming if necessary.
+                classifier_key = f"ClassifierHead{i}"
+
+                # Log training metrics using wandb.
+                wandb.log({
+                    f"Epoch_Encoder_{i}": int(e),
+                    f"Loss_Train_Encoder_{i}": loss_i,
+                    f"Accuracy_Train_Classifier_{i}": classification_metrics[classifier_key]['Accuracy'],
+                    f"F1_Score_Macro_Train_Classifier_{i}": classification_metrics[classifier_key]['F1_Score_Macro'],
+                    f"F1_Score_Weighted_Train_Classifier_{i}": classification_metrics[classifier_key]['F1_Score_Weighted']
+                })
+
+            if e % 1 == 0:
+                log("Training Metrics", metric=classification_metrics)
+                # Run validation every 5 epochs.
+                classification_metrics_val, loss_val_dict = self.validation(e)
+                log("Validation Metrics", metric=classification_metrics_val)
+
+                print(classification_metrics_val)
+                for i in range(len([a for a in self.MODELS if 'ClassifierHead' in a])):
+                    # Use the appropriate loss for the encoder during validation.
+                    loss_val = loss_val_dict[f'Encoder{i}']
+
+                    classifier_key = f"ClassifierHead{i}"
+
+                    wandb.log({
+                        f"Epoch_Encoder_{i}": int(e),
+                        f"Loss_Validation_Encoder_{i}": loss_val,
+                        f"Accuracy_Validation_Classifier_{i}": classification_metrics_val[classifier_key]['Accuracy'],
+                        f"F1_Score_Macro_Validation_Classifier_{i}": classification_metrics_val[classifier_key]['F1_Score_Macro'],
+                        f"F1_Score_Weighted_Validation_Classifier_{i}": classification_metrics_val[classifier_key]['F1_Score_Weighted']
+                    })
+
+                    # Example: if loss_val_dict is keyed by optimizer name (or a corresponding key), then update each scheduler:
+                    for key, scheduler in self.schedulers.items():
+                        if f"{i}" in key:
+                            scheduler.step(loss_val)
+                            print(scheduler.get_last_lr())
+                            wandb.log({key:scheduler.get_last_lr()[0]})
+            self.Tester()
+
+
+        if self.wandb == True:
+            wandb.finish()
+
+        log("Training finished")
+
+        path_models = self.root + f'models/{args.dataset}/InterpersonContrastive/UnisensorEncoder/{self.experiment}/{self.seed}/{self.id}/'
+        os.makedirs(path_models, exist_ok=True)  # Ensure the directory exists
+        log(f"Saving models in {path_models}")
+
+        for model_name, model in self.MODELS.items():
+            save_path = os.path.join(path_models, f"{model_name}.pt")
+            log(f"Saving {model_name} to {save_path}")
+            self.save_model(model, save_path, path_models)
+
+
+
+        # Majority voting function
+    def majority_vote(self,predictions):
+        """
+        Performs majority voting on a list of predictions from multiple classifiers.
+        Args:
+            predictions (list of tensors): List of tensors containing predictions from each model.
+        Returns:
+            torch.Tensor: Final predictions after majority voting.
+        """
+        predictions_stack = torch.vstack(predictions)  # Shape: (num_models, batch_size)
+        print(predictions_stack.shape)
+        majority_preds, _ = torch.mode(predictions_stack, dim=0)  # Compute majority vote
+        return majority_preds
+
+
+    # # ----------------------- Evaluation Function ----------------------- #
+    # def Tester(self):
+    #     """
+    #     Evaluates multiple MLP classifiers using majority voting.
+    #     """
+    #     Encoders = [value for a, value in self.MODELS.items() if 'Encoder' in a]  # List of Encoder models
+    #     ClassifierHeads = [value for a, value in self.MODELS.items() if 'ClassifierHead' in a]  # List of Classifier models
+    #     TestDataloader = self.DATALOADERS['Test']
+    #
+    #
+    #
+    #     # First, filter out the models that match the condition.
+    #     # First, filter out the models that match the condition.
+    #     classifier_keys = [key for key in self.MODELS if 'ClassifierHead' in key]
+    #
+    #     classification_performance = {
+    #         'Classifier': {'Accuracy': 0.0, 'F1_Score_Macro': 0.0, 'F1_Score_Weighted': 0.0}
+    #     }
+    #
+    #     # Now, create dictionaries with keys 0 to N-1 (where N is the number of matching models).
+    #     target_list = {i: [] for i in range(len(classifier_keys))}
+    #     predictions_list = {i: [] for i in range(len(classifier_keys))}
+    #
+    #     softmax = nn.Softmax(dim=1)
+    #
+    #     # Set models to evaluation mode
+    #     for enc, classi in zip(Encoders,ClassifierHeads):
+    #         enc.eval()
+    #         classi.eval()
+    #
+    #     with torch.no_grad():
+    #         for samples, labels, person in TestDataloader:
+    #             # Shift data to device.
+    #             samples = torch.unsqueeze(samples, 1).float().to(args.device)
+    #             labels = labels.long().to(args.device)
+    #             if len(samples.shape) == 2:
+    #                 samples = torch.unsqueeze(samples, 0)
+    #                 labels = torch.unsqueeze(labels, 0)
+    #
+    #             branch_results = {}
+    #             for id, classifier in enumerate(ClassifierHeads):
+    #                 embeddings = Encoders[id](samples)
+    #                 class_out = classifier(embeddings)
+    #
+    #                 predictions_list[id].append(torch.argmax(softmax(class_out), dim=1).detach().cpu().numpy())
+    #                 target_list[id].append(labels.detach().cpu().numpy())
+    #
+    #     for id,classifier in enumerate(ClassifierHeads):
+    #         y_true = np.concatenate(target_list[id])
+    #
+    #     all_sensor_predictions = []  # This will be a list of tensors, one tensor per sensor
+    #
+    #     for sensor_id in predictions_list:
+    #         # Convert each prediction to a tensor if needed and combine batches
+    #         sensor_preds = [
+    #             torch.tensor(pred) if not torch.is_tensor(pred) else pred
+    #             for pred in predictions_list[sensor_id]
+    #         ]
+    #
+    #         # If predictions were gathered in multiple batches, concatenate them along the batch dimension.
+    #         # If there's only one batch, use it directly.
+    #         if len(sensor_preds) > 1:
+    #             sensor_preds_combined = torch.cat(sensor_preds, dim=0)
+    #         else:
+    #             sensor_preds_combined = sensor_preds[0]
+    #
+    #         # Append the combined predictions for this sensor
+    #         all_sensor_predictions.append(sensor_preds_combined)
+    #
+    #     labels_unique = np.unique(y_true)
+    #
+    #     y_pred = self.majority_vote(all_sensor_predictions)
+    #     classification_performance['Classifier']['F1_Score_Macro'] = f1_score(
+    #         y_true=y_true, y_pred=y_pred, labels=labels_unique, average='macro'
+    #     )
+    #     classification_performance['Classifier']['F1_Score_Weighted'] = f1_score(
+    #         y_true=y_true, y_pred=y_pred, labels=labels_unique, average='weighted'
+    #     )
+    #     classification_performance['Classifier']['Accuracy'] = accuracy_score(
+    #         y_true=y_true, y_pred=y_pred
+    #     )
+    #
+    #     return classification_performance
+
+
+def print_results(classification_performance):
+    # Retrieve classifier metrics from the dictionaries
+    classifier_metrics = classification_performance.get('Classifier', {})
+
+    # Prepare data for tabulation
+    table_data = [
+        ["F1 Score (Macro)", classifier_metrics.get("F1_Score_Macro", "N/A")],
+        ["F1 Score (Weighted)", classifier_metrics.get("F1_Score_Weighted", "N/A")],
+        ["Accuracy", classifier_metrics.get("Accuracy", "N/A")]
+    ]
+
+    # Print the table using a fancy grid format
+    print(tabulate(table_data, headers=["Metric", "Value"], tablefmt="fancy_grid"))
+
+
+
+
+if __name__ == '__main__':
+    args = args_parse()
+    dataset_sensors = _get_sensors_indices(args.dataset)
+    NSensors = dataset_sensors['NSensors']
+
+    MODELS = {f"Encoder{a}":HAR_CNN(6, args.nclass, args) for a in range(NSensors) }
+    MODELS.update({f"ClassifierHead{a}": ClassifierHead(128, args) for a in range(NSensors)})
+    MODELS.update({f"ProjectionHead{a}": ProjectionHead(128, args) for a in range(NSensors)})
+
+
+    CRITERION = {
+        'CriterionClassifierHead': nn.CrossEntropyLoss(),
+        'CriterionProjectioHead':NPairsLoss()
+    }
+
+    OPTIMIZER = {name: Adam(model.parameters(), lr = args.lr) for name, model in MODELS.items()}
+
+    DATALOADERS = get_dataloader(args)
+
+
+    Trainer = Trainer(DATALOADERS, CRITERION, MODELS, OPTIMIZER, args)
+    Trainer.train()
+
+    classification_performance= Trainer.Tester()
+
+
+    print(classification_performance)
+
+    print_results(classification_performance)
